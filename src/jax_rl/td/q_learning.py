@@ -234,6 +234,25 @@ def q_learning_jit(
 
 
 
+def symmetric_double_max(q1: jax.Array, q2: jax.Array) -> jax.Array:
+    """Average the two cross-evaluated estimates of the maximum.
+
+    Each argument is a nonempty one-dimensional vector of action estimates
+    from one data partition, in the same action order. Each vector selects
+    its first maximum and the other vector evaluates that action. The return
+    value is the mean of both directions. This estimates a maximum; it does
+    not perform a Q-learning update or apply an action mask.
+
+    Ties are broken by the first index, as in ``jax.numpy.argmax``. The
+    function supports JAX transformations such as ``jit`` and ``vmap``.
+    """
+    q1 = jnp.asarray(q1)
+    q2 = jnp.asarray(q2)
+    if q1.ndim != 1 or q2.ndim != 1 or q1.shape != q2.shape or q1.size == 0:
+        raise ValueError('q1 and q2 must be nonempty 1D arrays of equal shape')
+    return 0.5 * (q2[jnp.argmax(q1)] + q1[jnp.argmax(q2)])
+
+
 def double_q_learning_update(
     Q1,
     Q2,
