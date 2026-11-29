@@ -253,6 +253,24 @@ def symmetric_double_max(q1: jax.Array, q2: jax.Array) -> jax.Array:
     return 0.5 * (q2[jnp.argmax(q1)] + q1[jnp.argmax(q2)])
 
 
+def interpolated_double_max(q_values, q1, q2, coefficient):
+    """Blend the pooled maximum and symmetric Double maximum estimates.
+
+    ``coefficient`` is the weight on the pooled maximum; zero gives the
+    symmetric Double estimate and one gives the pooled maximum. Callers should
+    supply a coefficient in [0, 1]. Each q vector must be nonempty, 1D, and
+    use the same action ordering. Ties use the first maximum. This returns a
+    scalar estimate, not a complete TD update. Supports JAX jit and vmap.
+    """
+    q_values = jnp.asarray(q_values)
+    q1 = jnp.asarray(q1)
+    q2 = jnp.asarray(q2)
+    if q_values.ndim != 1 or q_values.shape != q1.shape:
+        raise ValueError('q_values, q1 and q2 must be nonempty 1D arrays of equal shape')
+    symmetric = symmetric_double_max(q1, q2)
+    return coefficient * jnp.max(q_values) + (1 - coefficient) * symmetric
+
+
 def double_q_learning_update(
     Q1,
     Q2,
