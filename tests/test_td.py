@@ -3882,3 +3882,280 @@ class TestNStepTreeBackupReturn:
         # G6 = 2 + 4.5 + 0.75*(10-5) = 10.25
         # G5 = 1 + 5 + 0.25*(10.25-2) = 8.0625
         assert jnp.isclose(G, 8.0625)
+
+
+from jax_rl.td.sarsa import n_step_tree_backup
+
+
+class TwoStepTreeBackupEnv:
+    """
+    S0 -- reward 2 --> S1 -- reward 4 --> Terminal
+
+    Two actions are available, but transitions are
+    independent of the action selected.
+    """
+
+    num_states = 3
+    num_actions = 2
+
+    def __init__(self):
+        self.step_calls = 0
+
+    def reset(self, key):
+        state = jnp.int32(0)
+        return state, state
+
+    def step(self, key, env_state, action):
+        self.step_calls += 1
+
+        if int(env_state) == 0:
+            next_state = jnp.int32(1)
+            reward = jnp.float32(2.0)
+            terminated = jnp.bool_(False)
+        elif int(env_state) == 1:
+            next_state = jnp.int32(2)
+            reward = jnp.float32(4.0)
+            terminated = jnp.bool_(True)
+        else:
+            raise AssertionError("Step called after termination")
+
+        return next_state, next_state, reward, terminated, {}
+
+
+class TreeBackupBehaviorPolicy:
+    def __init__(self, action=0):
+        self.action = action
+
+    def select_action(self, key, q_values):
+        return jnp.int32(self.action)
+
+
+class TreeBackupTargetPolicy:
+    def __init__(self, probs):
+        self.probs = jnp.asarray(probs, dtype=jnp.float32)
+
+    def action_probs(self, q_values):
+        return self.probs
+
+
+
+
+class TestNStepTreeBackup:
+    def setup_method(self):
+        self.env = TwoStepTreeBackupEnv()
+        self.behavior_policy = TreeBackupBehaviorPolicy(0)
+        self.target_policy = TreeBackupTargetPolicy(
+            [0.25, 0.75]
+        )
+        self.key = jax.random.key(42)
+
+    def train(self, **kwargs):
+        return n_step_tree_backup(
+            self.env,
+            self.behavior_policy,
+            self.target_policy,
+            self.key,
+            **kwargs,
+        )
+
+    def test_zero_episodes(self):
+        Q = self.train(num_episodes=0)
+
+        assert Q.shape == (3, 2)
+        assert jnp.array_equal(Q, jnp.zeros((3, 2)))
+        assert self.env.step_calls == 0
+
+    def test_one_step_expected_sarsa(self):
+        Q = self.train(
+            num_episodes=1,
+            n=1,
+            alpha=0.5,
+            gamma=0.9,
+        )
+
+        # All Q-values start at zero.
+        #
+        # S0:
+        # G0 = 2 + 0.9 * V_pi(S1) = 2
+        # Q(S0,0) = 0.5 * 2 = 1
+        #
+        # S1:
+        # G1 = 4
+        # Q(S1,0) = 0.5 * 4 = 2
+
+        expected = jnp.array([
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 0.0],
+        ])
+
+        assert jnp.allclose(Q, expected)
+        assert self.env.step_calls == 2
+
+    def test_one_step_bootstraps_from_learned_q(self):
+        Q = self.train(
+            num_episodes=2,
+            n=1,
+            alpha=0.5,
+            gamma=0.9,
+        )
+
+        # Episode 1:
+        # Q(S0,0) = 1
+        # Q(S1,0) = 2
+        #
+        # Episode 2, at S0:
+        # V_pi(S1) = 0.25*2 + 0.75*0 = 0.5
+        # G0 = 2 + 0.9*0.5 = 2.45
+        # Q(S0,0) = 1 + 0.5*(2.45-1) = 1.725
+        #
+        # At S1:
+        # Q(S1,0) = 2 + 0.5*(4-2) = 3
+
+        expected = jnp.array([
+            [1.725, 0.0],
+            [3.0, 0.0],
+            [0.0, 0.0],
+        ])
+
+        assert jnp.allclose(Q, expected)
+
+    @pytest.mark.parametrize(
+        "behavior_action, target_probs, expected_q0",
+        [
+            (0, [0.25, 0.75], 1.45),
+            (1, [0.25, 0.75], 2.35),
+            (0, [0.0, 1.0], 1.0),
+        ],
+    )
+    def test_two_step_off_policy_backup(
+        self, behavior_action, target_probs, expected_q0
+    ):
+        self.behavior_policy = TreeBackupBehaviorPolicy(
+            behavior_action
+        )
+        self.target_policy = TreeBackupTargetPolicy(
+            target_probs
+        )
+
+        Q = self.train(
+            num_episodes=1,
+            n=2,
+            alpha=0.5,
+            gamma=0.9,
+        )
+
+        # G1 = 4
+        #
+        # At S0, all Q-values are initially zero.
+        # G0 = 2 + 0.9*pi(A1|S1)*4
+        #
+        # Q(S0,A0) = 0.5*G0
+
+        expected = jnp.zeros((3, 2))
+        expected = expected.at[0, behavior_action].set(
+            expected_q0
+        )
+        expected = expected.at[1, behavior_action].set(
+            2.0
+        )
+
+        assert jnp.allclose(Q, expected)
+
+    def test_terminal_flushing_before_n_steps(self):
+        Q = self.train(
+            num_episodes=1,
+            n=3,
+            alpha=0.5,
+            gamma=0.9,
+        )
+
+        # Episode terminates after 2 transitions.
+        # Both pending updates must still be performed.
+        #
+        # G1 = 4
+        # G0 = 2 + 0.9*0.25*4 = 2.9
+
+        expected = jnp.array([
+            [1.45, 0.0],
+            [2.0, 0.0],
+            [0.0, 0.0],
+        ])
+
+        assert jnp.allclose(Q, expected)
+
+        # Terminal flushing must not call env.step again.
+        assert self.env.step_calls == 2
+
+    def test_zero_discount(self):
+        Q = self.train(
+            num_episodes=1,
+            n=3,
+            alpha=0.5,
+            gamma=0.0,
+        )
+
+        expected = jnp.array([
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 0.0],
+        ])
+
+        assert jnp.allclose(Q, expected)
+
+    def test_exact_max_steps(self):
+        Q = self.train(
+            num_episodes=1,
+            n=3,
+            alpha=0.5,
+            max_steps=2,
+        )
+
+        assert jnp.isclose(Q[0, 0], 1.5)
+        assert jnp.isclose(Q[1, 0], 2.0)
+        assert self.env.step_calls == 2
+
+    def test_max_steps_exceeded(self):
+        with pytest.raises(
+            RuntimeError,
+            match="did not terminate",
+        ):
+            self.train(
+                num_episodes=1,
+                n=3,
+                max_steps=1,
+            )
+
+    def test_terminal_state_not_updated(self):
+        Q = self.train(
+            num_episodes=20,
+            n=3,
+            alpha=0.5,
+        )
+
+        assert jnp.array_equal(Q[2], jnp.zeros(2))
+
+    def test_reproducibility(self):
+        kwargs = dict(
+            num_episodes=20,
+            n=3,
+            alpha=0.1,
+            gamma=0.9,
+        )
+
+        Q1 = self.train(**kwargs)
+        Q2 = self.train(**kwargs)
+
+        assert jnp.array_equal(Q1, Q2)
+
+    @pytest.mark.parametrize("n", [0, -1])
+    def test_invalid_n(self, n):
+        with pytest.raises(ValueError, match="n"):
+            self.train(num_episodes=1, n=n)
+
+    def test_invalid_max_steps(self):
+        with pytest.raises(ValueError, match="max_steps"):
+            self.train(
+                num_episodes=1,
+                max_steps=0,
+            )
