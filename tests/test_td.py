@@ -4159,3 +4159,71 @@ class TestNStepTreeBackup:
                 num_episodes=1,
                 max_steps=0,
             )
+
+
+from jax_rl.td.sarsa import (
+    n_step_tree_backup_jit,
+)
+
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5])
+@pytest.mark.parametrize("gamma", [0.0, 0.9, 1.0])
+def test_n_step_tree_backup_jit_matches_reference(n, gamma):
+    env = Gridworld(size=4)
+
+    behavior_policy = EpsilonGreedyPolicy(epsilon=0.3)
+    target_policy = EpsilonGreedyPolicy(epsilon=0.05)
+
+    key = jax.random.key(42)
+
+    kwargs = dict(
+        num_episodes=20,
+        n=n,
+        alpha=0.1,
+        gamma=gamma,
+        max_steps=1000,
+    )
+
+    Q_reference = n_step_tree_backup(
+        env,
+        behavior_policy,
+        target_policy,
+        key,
+        **kwargs,
+    )
+
+    Q_jit = n_step_tree_backup_jit(
+        env,
+        behavior_policy,
+        target_policy,
+        key,
+        **kwargs,
+    )
+
+    assert jnp.allclose(
+        Q_reference,
+        Q_jit,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_n_step_tree_backup_jit_zero_episodes():
+    env = Gridworld(size=4)
+    policy = EpsilonGreedyPolicy(epsilon=0.1)
+
+    Q = n_step_tree_backup_jit(
+        env,
+        policy,
+        policy,
+        jax.random.key(42),
+        num_episodes=0,
+    )
+
+    assert jnp.array_equal(
+        Q,
+        jnp.zeros((env.num_states, env.num_actions)),
+    )
+
+

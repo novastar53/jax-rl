@@ -1285,3 +1285,347 @@ def n_step_tree_backup(
 
             t += 1
     return Q
+
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "env",
+        "behavior_policy",
+        "target_policy",
+        "num_episodes",
+        "n",
+        "max_steps",
+    ),
+)
+def _n_step_tree_backup_jit(
+    env,
+    behavior_policy,
+    target_policy,
+    key,
+    num_episodes,
+    n,
+    alpha,
+    gamma,
+    max_steps,
+):
+    size = n + 1
+    Q = jnp.zeros(
+        (env.num_states, env.num_actions),
+        dtype=jnp.float32,
+    )
+
+    def tree_backup_return(
+        Q, states, actions, rewards, tau, T
+    ):
+        h = jnp.minimum(tau + n, T)
+
+        def bootstrap(_):
+            s = states[h % size]
+            probs = jnp.asarray(
+                target_policy.action_probs(Q[s]),
+                dtype=Q.dtype,
+            )
+            return jnp.sum(probs * Q[s])
+
+        G = jax.lax.cond(
+            h < T,
+            bootstrap,
+            lambda _: jnp.array(0.0, dtype=Q.dtype),
+            operand=None,
+        )
+
+        def backward(i, G):
+            k = h - 1 - i
+            reward = rewards[(k + 1) % size]
+
+            def last_step(_):
+                return reward + gamma * G
+
+            def intermediate_step(_):
+                s_next = states[(k + 1) % size]
+                a_next = actions[(k + 1) % size]
+
+                q_next = Q[s_next]
+                probs = jnp.asarray(
+                    target_policy.action_probs(q_next),
+                    dtype=Q.dtype,
+                )
+
+                expected_q = jnp.sum(probs * q_next)
+
+                return reward + gamma * (
+                    expected_q
+                    + probs[a_next] * (
+                        G - q_next[a_next]
+                    )
+                )
+
+            return jax.lax.cond(
+                i == 0,
+                last_step,
+                intermediate_step,
+                operand=None,
+            )
+
+        return jax.lax.fori_loop(
+            0, h - tau, backward, G
+        )
+
+    def train_episode(carry, _):
+        Q, key, previous_failure = carry
+
+        def run_episode(_):
+            episode_key, reset_key, action_key = (
+                jax.random.split(key, 3)
+            )
+
+            env_state, observation = env.reset(reset_key)
+
+            action = jnp.asarray(
+                behavior_policy.select_action(
+                    action_key, Q[observation]
+                ),
+                dtype=jnp.int32,
+            )
+
+            states = jnp.zeros(size, dtype=jnp.int32)
+            actions = jnp.zeros(size, dtype=jnp.int32)
+            rewards = jnp.zeros(size, dtype=Q.dtype)
+
+            states = states.at[0].set(observation)
+            actions = actions.at[0].set(action)
+
+            initial = (
+                Q,
+                episode_key,
+                env_state,
+                observation,
+                action,
+                states,
+                actions,
+                rewards,
+                jnp.int32(0),               # t
+                jnp.int32(max_steps + 1),   # T (sentinel)
+                jnp.bool_(False),           # failed
+                jnp.bool_(False),           # done
+            )
+
+            def condition(carry):
+                failed = carry[10]
+                done = carry[11]
+                return ~(failed | done)
+
+            def body(carry):
+                (
+                    Q, key, env_state, observation,
+                    action, states, actions, rewards,
+                    t, T, failed, done,
+                ) = carry
+
+                def take_step(_):
+                    next_key, step_key, action_key = (
+                        jax.random.split(key, 3)
+                    )
+
+                    (
+                        next_env_state,
+                        next_observation,
+                        reward,
+                        terminated,
+                        _,
+                    ) = env.step(
+                        step_key, env_state, action
+                    )
+
+                    reward = jnp.asarray(
+                        reward, dtype=Q.dtype
+                    )
+
+                    next_states = states.at[
+                        (t + 1) % size
+                    ].set(next_observation)
+
+                    next_rewards = rewards.at[
+                        (t + 1) % size
+                    ].set(reward)
+
+                    next_action = jax.lax.cond(
+                        terminated,
+                        lambda _: action,
+                        lambda _: jnp.asarray(
+                            behavior_policy.select_action(
+                                action_key,
+                                Q[next_observation],
+                            ),
+                            dtype=jnp.int32,
+                        ),
+                        operand=None,
+                    )
+
+                    next_actions = jax.lax.cond(
+                        terminated,
+                        lambda _: actions,
+                        lambda _: actions.at[
+                            (t + 1) % size
+                        ].set(next_action),
+                        operand=None,
+                    )
+
+                    next_T = jnp.where(
+                        terminated, t + 1, T
+                    )
+
+                    step_failed = (
+                        ~terminated
+                    ) & (t + 1 >= max_steps)
+
+                    return (
+                        next_key,
+                        next_env_state,
+                        next_observation,
+                        next_action,
+                        next_states,
+                        next_actions,
+                        next_rewards,
+                        next_T,
+                        step_failed,
+                    )
+
+                def flush(_):
+                    return (
+                        key,
+                        env_state,
+                        observation,
+                        action,
+                        states,
+                        actions,
+                        rewards,
+                        T,
+                        jnp.bool_(False),
+                    )
+
+                (
+                    key, env_state, observation,
+                    action, states, actions, rewards,
+                    T, step_failed,
+                ) = jax.lax.cond(
+                    t < T,
+                    take_step,
+                    flush,
+                    operand=None,
+                )
+
+                tau = t - n + 1
+
+                def update_q(_):
+                    G = tree_backup_return(
+                        Q, states, actions, rewards,
+                        tau, T,
+                    )
+
+                    s_tau = states[tau % size]
+                    a_tau = actions[tau % size]
+
+                    delta = alpha * (
+                        G - Q[s_tau, a_tau]
+                    )
+
+                    return Q.at[
+                        s_tau, a_tau
+                    ].add(delta)
+
+                Q = jax.lax.cond(
+                    (tau >= 0) & (~step_failed),
+                    update_q,
+                    lambda _: Q,
+                    operand=None,
+                )
+
+                done = tau == T - 1
+
+                return (
+                    Q,
+                    key,
+                    env_state,
+                    observation,
+                    action,
+                    states,
+                    actions,
+                    rewards,
+                    t + 1,
+                    T,
+                    step_failed,
+                    done,
+                )
+
+            final = jax.lax.while_loop(
+                condition, body, initial
+            )
+
+            return final[0], final[1], final[10]
+
+        next_carry = jax.lax.cond(
+            previous_failure,
+            lambda _: (Q, key, previous_failure),
+            run_episode,
+            operand=None,
+        )
+
+        return next_carry, None
+
+    (Q, _, failed), _ = jax.lax.scan(
+        train_episode,
+        (Q, key, jnp.bool_(False)),
+        None,
+        length=num_episodes,
+    )
+
+    return Q, failed
+
+
+def n_step_tree_backup_jit(
+    env,
+    behavior_policy,
+    target_policy,
+    key,
+    num_episodes=10_000,
+    n=3,
+    alpha=0.1,
+    gamma=1.0,
+    max_steps=1000,
+):
+    """
+    JIT-compiled off-policy n-step Tree Backup.
+
+    Returns:
+        Q: Learned action-value table.
+    """
+    if num_episodes < 0:
+        raise ValueError("num_episodes must be nonnegative")
+
+    if n < 1:
+        raise ValueError("n must be positive")
+
+    if max_steps < 1:
+        raise ValueError("max_steps must be positive")
+
+    Q, failed = _n_step_tree_backup_jit(
+        env,
+        behavior_policy,
+        target_policy,
+        key,
+        num_episodes,
+        n,
+        alpha,
+        gamma,
+        max_steps,
+    )
+
+    if bool(failed):
+        raise RuntimeError(
+            f"Episode did not terminate within {max_steps} steps"
+        )
+
+    return Q
