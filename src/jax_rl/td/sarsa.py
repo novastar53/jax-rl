@@ -1194,17 +1194,20 @@ def n_step_tree_backup_return(
     Compute the n-step Tree Backup return for
     the state-action pair at time tau.
     """
-    value = 0.0
+    def compute_backup(k, T):
+        reward_next = rewards[(k + 1) % (n + 1)]
+        if k + 1 == T:
+            return reward_next 
+        s_next = states[(k + 1) % (n + 1)]
+        pi_next = target_policy.action_probs(Q[s_next])
+        if k + 1 == tau + n:
+            return reward_next + gamma * jnp.sum(pi_next * Q[s_next])
+        a_next = actions[(k + 1) % (n + 1)]
+        return reward_next + gamma * (
+            jnp.sum(pi_next * Q[s_next]) + pi_next[a_next] * (
+                compute_backup(k + 1, T) - Q[s_next, a_next]
+            )
+        )
 
-    if tau + n < T: 
-        idx = (tau + n) % (n + 1)
-        state = states[idx]
-        p_actions = target_policy.action_probs[state]
-        v = jnp.sum(p_actions * Q[state])
-        value += v * (gamma ** n)
-
-    for i in range(tau, min(tau + n, T)):
-        value += rewards[i % n] * gamma ** (i - tau)
-
-    return value
+    return compute_backup(tau, T)
 

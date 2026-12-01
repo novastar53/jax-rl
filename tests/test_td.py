@@ -3721,3 +3721,164 @@ def test_q_learning_jit_matches_python():
     assert jnp.isclose(Q_python[0, 0], expected)
     assert jnp.allclose(Q_jit, Q_python)
     assert jnp.allclose(returns, jnp.array([2.0, 2.0]))
+
+
+from jax_rl.td.sarsa import n_step_tree_backup_return
+
+
+
+class FixedTreeBackupPolicy:
+    def __init__(self, probs):
+        self.probs = jnp.asarray(probs, dtype=jnp.float32)
+
+    def action_probs(self, q_values):
+        return self.probs
+
+
+class TestNStepTreeBackupReturn:
+    def setup_method(self):
+        self.policy = FixedTreeBackupPolicy([0.25, 0.75])
+
+        self.Q = jnp.array([
+            [0.0, 0.0],
+            [2.0, 6.0],
+            [4.0, 8.0],
+        ])
+
+    def test_one_step_expected_sarsa(self):
+        states = jnp.array([0, 1])
+        actions = jnp.array([0, 1])
+        rewards = jnp.array([0.0, 3.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            self.Q, self.policy,
+            tau=0, T=3, n=1, gamma=0.9,
+        )
+
+        # G = 3 + 0.9 * (0.25*2 + 0.75*6)
+        assert jnp.isclose(G, 7.5)
+
+    def test_one_step_terminal(self):
+        states = jnp.array([0, 1])
+        actions = jnp.array([0, 0])
+        rewards = jnp.array([0.0, -2.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            self.Q, self.policy,
+            tau=0, T=1, n=1, gamma=0.9,
+        )
+
+        assert jnp.isclose(G, -2.0)
+
+    @pytest.mark.parametrize(
+        "next_action, expected",
+        [
+            (0, 7.1425),
+            (1, 7.7275),
+        ],
+    )
+    def test_two_step_backup(self, next_action, expected):
+        states = jnp.array([0, 1, 2])
+        actions = jnp.array([0, next_action, 0])
+        rewards = jnp.array([0.0, 1.0, 3.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            self.Q, self.policy,
+            tau=0, T=4, n=2, gamma=0.9,
+        )
+
+        assert jnp.isclose(G, expected, atol=1e-5)
+
+    def test_terminal_at_backup_horizon(self):
+        states = jnp.array([0, 1, 2])
+        actions = jnp.array([0, 0, 0])
+        rewards = jnp.array([0.0, 1.0, 3.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            self.Q, self.policy,
+            tau=0, T=2, n=2, gamma=0.9,
+        )
+
+        # Terminal at S2: no bootstrap from Q[S2].
+        # G1 = 3
+        # G0 = 1 + 0.9 * (5 + 0.25*(3-2))
+        assert jnp.isclose(G, 5.725)
+
+    def test_terminal_before_backup_horizon(self):
+        states = jnp.array([0, 1, 2, 0])
+        actions = jnp.array([0, 1, 0, 0])
+        rewards = jnp.array([0.0, 1.0, 4.0, 0.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            self.Q, self.policy,
+            tau=0, T=2, n=3, gamma=0.9,
+        )
+
+        # G1 = 4
+        # G0 = 1 + 0.9 * (5 + 0.75*(4-6))
+        assert jnp.isclose(G, 4.15)
+
+    def test_zero_probability_sampled_action(self):
+        policy = FixedTreeBackupPolicy([1.0, 0.0])
+
+        Q = jnp.array([
+            [0.0, 0.0],
+            [5.0, 100.0],
+            [9.0, 3.0],
+        ])
+
+        states = jnp.array([0, 1, 2])
+        actions = jnp.array([0, 1, 0])
+        rewards = jnp.array([0.0, 2.0, 20.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            Q, policy,
+            tau=0, T=4, n=2, gamma=1.0,
+        )
+
+        # A1 has zero probability under the target policy.
+        # Its continuation must contribute nothing.
+        # G = 2 + Q[S1, 0] = 7
+        assert jnp.isclose(G, 7.0)
+
+    def test_circular_buffer_wraparound(self):
+        n = 3
+        tau = 5
+
+        Q = jnp.array([
+            [0.0, 0.0],
+            [2.0, 6.0],
+            [3.0, 5.0],
+            [4.0, 8.0],
+        ])
+
+        # Buffer indices: 0, 1, 2, 3
+        #
+        # S5 -> index 1
+        # S6 -> index 2
+        # S7 -> index 3
+        # S8 -> index 0
+        states = jnp.array([3, 0, 1, 2])
+
+        # A6 = 0, A7 = 1
+        actions = jnp.array([0, 0, 0, 1])
+
+        # R6 = 1, R7 = 2, R8 = 3
+        rewards = jnp.array([3.0, 0.0, 1.0, 2.0])
+
+        G = n_step_tree_backup_return(
+            states, actions, rewards,
+            Q, self.policy,
+            tau=tau, T=20, n=n, gamma=1.0,
+        )
+
+        # G7 = 3 + 7 = 10
+        # G6 = 2 + 4.5 + 0.75*(10-5) = 10.25
+        # G5 = 1 + 5 + 0.25*(10.25-2) = 8.0625
+        assert jnp.isclose(G, 8.0625)
